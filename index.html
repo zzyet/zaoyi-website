@@ -4,142 +4,44 @@
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <title>造翼科技 ZaoYi Tech — AI 原生端到端软件开发 | zzyet.com</title>
-    <meta name="description" content="造翼科技（ZaoYi Tech）将 AI 深度融入软件开发全生命周期，从需求分析到部署上线，10 倍速端到端交付" />
+    <title>造翼科技 ZaoYi Tech — 智能体原生端到端软件开发 | zzyet.com</title>
+    <meta name="description" content="造翼科技（ZaoYi Tech）以规格驱动、多智能体并行与自动验证重建软件交付：人定义意图，智能体集群负责实现、验证与上线，10 倍速端到端交付" />
     <link rel="canonical" href="https://zzyet.com/" />
     <meta property="og:type" content="website" />
     <meta property="og:locale" content="zh_CN" />
     <meta property="og:url" content="https://zzyet.com/" />
     <meta property="og:site_name" content="造翼科技 ZaoYi Tech" />
-    <meta property="og:title" content="造翼科技 ZaoYi Tech — AI 原生端到端软件开发" />
-    <meta property="og:description" content="将 AI 深度融入软件开发全生命周期，从需求分析到部署上线，更快交付可上线软件。" />
+    <meta property="og:title" content="造翼科技 ZaoYi Tech — 智能体原生端到端软件开发" />
+    <meta property="og:description" content="规格驱动 · 多智能体并行 · 自动验证 · 线上信号回流——你定义意图，智能体集群负责交付。" />
     <meta property="og:image" content="https://zzyet.com/favicon.svg" />
     <meta name="twitter:card" content="summary" />
-    <meta name="twitter:title" content="造翼科技 ZaoYi Tech — AI 原生端到端软件开发" />
-    <meta name="twitter:description" content="将 AI 深度融入软件开发全生命周期，从需求分析到部署上线，更快交付可上线软件。" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;700;900&family=Source+Sans+3:wght@300;400;600;700&family=Source+Code+Pro:wght@400;500&display=swap" rel="stylesheet" />
-    <style>
-      /* Side Go code streams — colors match site accent / teal.
-         Fixed and vertically centered so they stay put on screen for the
-         whole page, regardless of scroll position. */
-      .code-stream {
-        position: fixed;
-        z-index: 0;
-        top: 50%;
-        transform: translateY(-50%);
-        width: 148px;
-        height: 58vh;
-        overflow: hidden;
-        pointer-events: none;
-        font-family: 'Source Code Pro', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-        font-size: 10px;
-        line-height: 1.55;
-        white-space: pre;
-        color: rgba(124, 92, 255, 0.62);
-        mask-image: linear-gradient(180deg, transparent, #000 18%, #000 82%, transparent);
-        -webkit-mask-image: linear-gradient(180deg, transparent, #000 18%, #000 82%, transparent);
-      }
-      .code-stream.left {
-        left: clamp(12px, 2vw, 36px);
-        text-align: left;
-        opacity: 0.9;
-      }
-      .code-stream.right {
-        right: clamp(16px, 3vw, 48px);
-        text-align: right;
-        color: rgba(6, 182, 212, 0.58);
-        opacity: 0.78;
-      }
-      html[data-theme="dark"] .code-stream { color: rgba(167, 139, 250, 0.58); }
-      html[data-theme="dark"] .code-stream.left { opacity: 0.88; }
-      html[data-theme="dark"] .code-stream.right { color: rgba(34, 211, 238, 0.55); opacity: 0.8; }
-      .code-stream span {
-        display: block;
-        animation: codeScroll 22s linear infinite;
-      }
-      .code-stream.right span {
-        animation-duration: 28s;
-        animation-direction: reverse;
-      }
-      @keyframes codeScroll {
-        from { transform: translateY(0); }
-        to { transform: translateY(-50%); }
-      }
-      @media (max-width: 1100px) {
-        .code-stream.left { display: none; }
-      }
-      @media (max-width: 960px) {
-        .code-stream { display: none; }
-      }
-      @media (prefers-reduced-motion: reduce) {
-        .code-stream span { animation: none; }
-        .code-stream { display: none; }
-      }
-    </style>
-  </head>
-  <body>
-    <div class="code-stream left" aria-hidden="true"><span id="code-left"></span></div>
-    <div class="code-stream right" aria-hidden="true"><span id="code-right"></span></div>
-
-    <div id="root"></div>
-    <script type="module" src="/src/main.jsx"></script>
+    <meta name="twitter:title" content="造翼科技 ZaoYi Tech — 智能体原生端到端软件开发" />
+    <meta name="twitter:description" content="规格驱动 · 多智能体并行 · 自动验证 · 线上信号回流——你定义意图，智能体集群负责交付。" />
+    <meta name="theme-color" content="#f8f8fc" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0f0f1a" media="(prefers-color-scheme: dark)" />
+    <!-- Apply the saved / system theme before first paint (avoids a light→dark flash). -->
     <script>
-      (function initGoCodeStreams() {
-        var lines = [
-          'package main',
-          '',
-          'import (',
-          '  "context"',
-          '  "fmt"',
-          '  "net/http"',
-          ')',
-          '',
-          'func Deploy(ctx context.Context) error {',
-          '  pipeline := NewAIPipeline()',
-          '  if err := pipeline.Analyze(); err != nil {',
-          '    return fmt.Errorf("analyze: %w", err)',
-          '  }',
-          '  return pipeline.Ship(ctx)',
-          '}',
-          '',
-          'type Agent struct {',
-          '  Model  string',
-          '  Tokens int',
-          '}',
-          '',
-          'func (a *Agent) Generate(prompt string) string {',
-          '  return a.infer(prompt)',
-          '}',
-          '',
-          'go func() {',
-          '  mux.HandleFunc("/api/v1/ship", handler)',
-          '  http.ListenAndServe(":8080", mux)',
-          '}()',
-          '',
-          'ch := make(chan Result, 8)',
-          'defer close(ch)',
-          '',
-          'select {',
-          'case r := <-ch:',
-          '  log.Printf("ok: %v", r)',
-          'case <-ctx.Done():',
-          '  return ctx.Err()',
-          '}',
-          '',
-          'var wg sync.WaitGroup',
-          'wg.Add(1)',
-          'go worker(ctx, &wg)',
-          'wg.Wait()',
-        ];
-        var block = lines.join('\n');
-        var text = block + '\n' + block + '\n' + block + '\n' + block;
-        var left = document.getElementById('code-left');
-        var right = document.getElementById('code-right');
-        if (left) left.textContent = text;
-        if (right) right.textContent = text;
+      (function () {
+        try {
+          var t = null;
+          if (localStorage.getItem('zaoyi-theme-manual') === '1') {
+            var s = localStorage.getItem('zaoyi-theme');
+            if (s === 'light' || s === 'dark') t = s;
+          }
+          if (!t) t = window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+          document.documentElement.setAttribute('data-theme', t);
+        } catch (e) {}
       })();
     </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <!-- Non-blocking web fonts: CSS stacks fall back to PingFang / YaHei, so the
+         page renders immediately even when Google Fonts is slow or unreachable. -->
+    <link rel="stylesheet" media="print" onload="this.media='all'" href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;700;900&family=Source+Sans+3:wght@300;400;600;700&family=Source+Code+Pro:wght@400;500&display=swap" />
+    <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;700;900&family=Source+Sans+3:wght@300;400;600;700&family=Source+Code+Pro:wght@400;500&display=swap" /></noscript>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
   </body>
 </html>

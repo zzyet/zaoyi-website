@@ -1,5 +1,11 @@
 import { useState, useEffect, useRef, createContext, useContext } from 'react'
-import { motion, useTransform, useInView, useMotionValue, useSpring } from 'framer-motion'
+import { WaterField } from './waterField'
+import { LazyMotion, MotionConfig, domAnimation, m, useTransform, useInView, useMotionValue, useSpring } from 'framer-motion'
+
+// Touch / small-screen detection — evaluated once instead of on every render.
+const IS_COARSE =
+  typeof window !== 'undefined' &&
+  (window.matchMedia('(max-width: 768px)').matches || window.matchMedia('(pointer: coarse)').matches)
 
 // ─── Theme Context ──────────────────────────────────────────────────────────
 const ThemeContext = createContext({ theme: 'light', toggleTheme: () => {} })
@@ -53,394 +59,515 @@ function ThemeProvider({ children }) {
   )
 }
 
-// ─── Dot Grid + Water Ripple Background ─────────────────────────────────────
-// Desktop: mouse path + click ripples, continuous RAF.
-// Mobile: grid hidden by default; tap reveals denser dots + a strong water-drop
-// ripple, then fades the grid away and stops RAF.
+// ─── Dot Grid + Water Surface Background ────────────────────────────────────
+// A real height-field water simulation (see waterField.js) drives a dot grid
+// rendered as a "holographic surface":
+//   · dots shift with the surface slope (refraction) and shift hue with
+//     height — crests go cyan, troughs go violet, still water stays lavender
+//   · energetic regions (passing waves, the cursor lens) light up a wireframe
+//     mesh between neighbouring dots
+//   · bright crests get a soft bloom halo
+//   · a click fires a thin shock ring + a HUD reticle with coordinates
+// Desktop: cursor leaves a wake, click drops a stone.
+// Mobile: grid hidden by default; a tap reveals what the water touches, then
+// everything fades out and the loop stops.
 function VBCodeBackground() {
   const canvasRef = useRef(null)
-  const ripplesRef = useRef([])
-  const mouseRef = useRef({ x: -9999, y: -9999, lastX: -9999, lastY: -9999, lastSpawn: 0 })
-  const dotsRef = useRef([])
-  const rafRef = useRef(null)
 
   useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return
-    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
-    if (reduceMotion) {
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
       canvas.style.display = 'none'
       return
     }
 
-    const isCoarse =
-      window.matchMedia('(max-width: 768px)').matches ||
-      window.matchMedia('(pointer: coarse)').matches
-
+    const isCoarse = IS_COARSE
     const ctx = canvas.getContext('2d', { alpha: true })
-    // Mobile: denser grid; springier, sharper rings for a livelier water feel
-    const GAP = isCoarse ? 15 : 24
-    const DOT_RADIUS = isCoarse ? 1.6 : 1.55
-    const WAVE_SPEED = isCoarse ? 235 : 360
-    const WAVE_AMPLITUDE = isCoarse ? 30 : 21
-    const WAVE_LENGTH = isCoarse ? 120 : 150
-    const WAVE_ENVELOPE = WAVE_LENGTH * (isCoarse ? 1.45 : 1.75)
-    const WAVE_LIFETIME = isCoarse ? 2450 : 2700
-    const SPAWN_GAP = 28
-    const SPAWN_INTERVAL = 28
+
+    // ── Tuning ────────────────────────────────────────────────────────────
+    const GAP = isCoarse ? 15 : 24 // dot spacing (px)
+    const SUB = 2 // simulation cells per dot spacing (finer sim = rounder rings)
+    const CELL = GAP / SUB
+    const COURANT = 0.15
+    const STEP_MS = 1000 / 120 // fixed physics step, independent of display Hz
+    const MAX_STEPS = 4 // per frame, so a stalled tab doesn't spiral
+    // Wave front speed in px/ms — the shock ring rides exactly on it
+    const WAVE_SPEED = (Math.sqrt(COURANT) * CELL) / STEP_MS
+    const DOT_RADIUS = isCoarse ? 1.5 : 1.45
+    const DISPLACE = isCoarse ? 8 : 9 // px of shift per unit slope
+    const MAX_SHIFT = GAP * 0.45
+    const SLOPE_GLOW = isCoarse ? 1.8 : 1.4
+    const LIGHT_GLOW = 0.9 // highlight on slopes facing the light
+    const SHADOW = 0.5 // dimming on slopes facing away
+    const HUE_GAIN = 3.2 // how quickly height pushes colour to cyan / violet
+    const DROP_RADIUS = isCoarse ? 16 : 22
+    const DROP_DEPTH = isCoarse ? 7 : 6
+    const WAKE_DEPTH = 0.15
+    const WAKE_SATURATION = 0.9
+    const WAKE_SPACING = CELL * 1.5
     const HOVER_RADIUS = 170
-    const HOVER_STRENGTH = 2.5
-    const SPRING = isCoarse ? 0.17 : 0.2
-    const DAMPING = isCoarse ? 0.78 : 0.74
-    const MAX_RIPPLES = isCoarse ? 10 : 18
-    const TAP_STRENGTH = 2.05
-    const TAP_CLICK_DEBOUNCE = 420
-    // Per-dot visibility: charge when the ring hits, then each dot fades on its own.
-    // Mobile fades in gently (bloom) instead of snapping to full brightness.
-    const LIT_IN = isCoarse ? 0.4 : 0.7
-    const LIT_OUT = 0.13
-    const GLOW_FOLLOW = isCoarse ? 0.26 : 0.26
-    const TANGENT_MIX = isCoarse ? 0.28 : 0.14 // slight swirl so motion feels less radial-only
-    // Wave crest harmonics — mobile uses a softer blend (less high-frequency
-    // texture) so the ring reads as one smooth pulse instead of a busy ripple.
-    const HARMONIC_1 = isCoarse ? 0.82 : 0.72
-    const HARMONIC_2 = isCoarse ? 0.15 : 0.22
-    const HARMONIC_3 = isCoarse ? 0.03 : 0.06
+    const HOVER_FOLLOW = 0.16
+    const LIT_IN = 0.35
+    const LIT_OUT = 0.1
+    const MESH_MIN = 0.14 // energy needed before a mesh segment appears
+    const HALO_MIN = 0.5 // glow needed before a crest blooms
+    const SHOCK_LIFE = 1100
+    const HUD_LIFE = 1000
+    const QUIET = 0.015 // surface peak below which the water counts as still
+    const HUES = 7 // violet … lavender (rest) … cyan
+    const ALEVELS = 16
+    const MLEVELS = 10
     const TWO_PI = Math.PI * 2
-    const INV_WAVE_LENGTH = 1 / WAVE_LENGTH
-    const ENVELOPE_SIGMA2 = 2 * (WAVE_ENVELOPE / 2.6) ** 2
 
-    let width = 0, height = 0, dpr = 1
-    let lastFrame = performance.now()
+    const field = new WaterField({ cell: CELL, courant: COURANT, damping: isCoarse ? 0.985 : 0.992 })
+    const dotBuckets = Array.from({ length: HUES * ALEVELS }, () => [])
+    const meshBuckets = Array.from({ length: MLEVELS }, () => [])
+    const halos = []
+    const shocks = [] // { x, y, born }
+    let dots = [] // { i, x, y, glow, lit }
+    let dotCols = 0
+    let PX = new Float32Array(0)
+    let PY = new Float32Array(0)
+    let EN = new Float32Array(0)
+    let width = 0, height = 0
     let drawing = false
-    let lastTapSpawn = 0
-    let colorCache = { theme: '', baseAlpha: 0.07, peakAlpha: 0.24, rgb: '124,110,190' }
+    let raf = null
+    let lastFrame = 0
+    let acc = 0
+    let lastInput = performance.now()
+    let lastTap = 0
+    const mouse = { x: -9999, y: -9999, px: -9999, py: -9999, travel: 0, t: 0 }
 
-    const getColors = () => {
-      const theme = document.documentElement.getAttribute('data-theme') || 'light'
-      if (colorCache.theme === theme) return colorCache
-      const isDark = theme === 'dark'
-      colorCache = {
-        theme,
-        baseAlpha: isCoarse ? (isDark ? 0.2 : 0.14) : (isDark ? 0.1 : 0.07),
-        peakAlpha: isCoarse ? (isDark ? 0.55 : 0.46) : (isDark ? 0.28 : 0.24),
-        rgb: isDark ? '168,155,220' : '124,110,190',
+    // ── Palette ───────────────────────────────────────────────────────────
+    const mix = (a, b, t) => a.map((v, k) => Math.round(v + (b[k] - v) * t))
+    let theme = null
+    const getTheme = () => {
+      const name = document.documentElement.getAttribute('data-theme') || 'light'
+      if (theme && theme.name === name) return theme
+      const isDark = name === 'dark'
+      const violet = isDark ? [167, 139, 250] : [124, 92, 255]
+      // Mid hue (between crest & trough) — a vivid indigo, not the muddy
+      // lavender-grey, so energetic dots never read as grey.
+      const rest = isDark ? [129, 140, 248] : [99, 102, 241]
+      const cyan = isDark ? [34, 211, 238] : [6, 182, 212]
+      const half = (HUES - 1) / 2
+      const hues = Array.from({ length: HUES }, (_, h) =>
+        h <= half ? mix(violet, rest, h / half) : mix(rest, cyan, (h - half) / half),
+      )
+      const peak = isCoarse ? (isDark ? 0.62 : 0.52) : (isDark ? 0.5 : 0.4)
+      const styles = []
+      for (let h = 0; h < HUES; h++) {
+        for (let a = 0; a < ALEVELS; a++) {
+          styles.push(`rgba(${hues[h].join(',')},${((peak * (a + 1)) / ALEVELS).toFixed(4)})`)
+        }
       }
-      return colorCache
+      // One soft bloom sprite per hue, drawn with drawImage (cheap)
+      const sprites = hues.map((rgb) => {
+        const s = document.createElement('canvas')
+        s.width = s.height = 64
+        const g = s.getContext('2d')
+        const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32)
+        grad.addColorStop(0, `rgba(${rgb.join(',')},0.9)`)
+        grad.addColorStop(0.35, `rgba(${rgb.join(',')},0.28)`)
+        grad.addColorStop(1, `rgba(${rgb.join(',')},0)`)
+        g.fillStyle = grad
+        g.fillRect(0, 0, 64, 64)
+        return s
+      })
+      const mesh = ctx.createLinearGradient(0, 0, width, height)
+      mesh.addColorStop(0, `rgb(${violet.join(',')})`)
+      mesh.addColorStop(0.5, `rgb(${mix(violet, cyan, 0.5).join(',')})`)
+      mesh.addColorStop(1, `rgb(${cyan.join(',')})`)
+      theme = {
+        name,
+        isDark,
+        base: isCoarse ? (isDark ? 0.2 : 0.14) : (isDark ? 0.1 : 0.07),
+        peak,
+        styles,
+        sprites,
+        mesh,
+        meshAlpha: isDark ? 0.42 : 0.3,
+        haloAlpha: isDark ? 0.55 : 0.26,
+        accent: `rgb(${mix(violet, cyan, 0.35).join(',')})`,
+        hud: isDark ? 'rgba(200,210,255,' : 'rgba(70,60,140,',
+      }
+      return theme
     }
 
     const buildDots = () => {
-      const cols = Math.ceil(width / GAP) + 2
-      const rows = Math.ceil(height / GAP) + 2
-      const offsetX = (width - (cols - 1) * GAP) / 2
-      const offsetY = (height - (rows - 1) * GAP) / 2
-      const dots = []
-      for (let row = 0; row < rows; row++) {
-        for (let col = 0; col < cols; col++) {
-          dots.push({
-            x: offsetX + col * GAP,
-            y: offsetY + row * GAP,
-            dx: 0,
-            dy: 0,
-            vx: 0,
-            vy: 0,
-            glow: 0,
-            lit: 0,
-          })
+      const { cols, rows, ox, oy } = field
+      dots = []
+      dotCols = 0
+      // Dots sit on every SUB-th cell inside the visible area (never on the
+      // outermost row, so central differences always have neighbours).
+      for (let r = 1; r < rows - 1; r += SUB) {
+        const y = oy + r * CELL
+        if (y < -GAP || y > height + GAP) continue
+        let n = 0
+        for (let c = 1; c < cols - 1; c += SUB) {
+          const x = ox + c * CELL
+          if (x < -GAP || x > width + GAP) continue
+          dots.push({ i: r * cols + c, x, y, glow: 0, lit: 0 })
+          n++
         }
+        dotCols = n
       }
-      dotsRef.current = dots
-    }
-
-    const clearCanvas = () => {
-      ctx.clearRect(0, 0, width, height)
-    }
-
-    const resetDotsRest = () => {
-      const dots = dotsRef.current
-      for (let i = 0; i < dots.length; i++) {
-        const dot = dots[i]
-        dot.dx = 0
-        dot.dy = 0
-        dot.vx = 0
-        dot.vy = 0
-        dot.glow = 0
-        dot.lit = 0
-      }
-    }
-
-    const spawnRipple = (x, y, strength = 1, bornOffset = 0) => {
-      ripplesRef.current.push({ x, y, born: performance.now() + bornOffset, strength })
-      while (ripplesRef.current.length > MAX_RIPPLES) {
-        ripplesRef.current.shift()
-      }
-    }
-
-    // Primary drop + a softer trailing ring (mobile water echo)
-    const spawnTapRipplePair = (x, y) => {
-      spawnRipple(x, y, TAP_STRENGTH, 0)
-      if (isCoarse) spawnRipple(x, y, TAP_STRENGTH * 0.42, 110)
-    }
-
-    const easeOutCubic = (t) => 1 - (1 - t) ** 3
-
-    const draw = (now) => {
-      const dt = Math.min(32, now - lastFrame) / 16.67
-      lastFrame = now
-      ctx.clearRect(0, 0, width, height)
-
-      const ripples = ripplesRef.current
-      for (let i = ripples.length - 1; i >= 0; i--) {
-        if (now - ripples[i].born > WAVE_LIFETIME) ripples.splice(i, 1)
-      }
-
-      const { baseAlpha, peakAlpha, rgb } = getColors()
-      const dots = dotsRef.current
-      const mx = mouseRef.current.x
-      const my = mouseRef.current.y
-      const spring = 1 - Math.pow(1 - SPRING, dt)
-      const damp = Math.pow(DAMPING, dt)
-      let anyLit = false
-
-      for (let i = 0; i < dots.length; i++) {
-        const dot = dots[i]
-        let tx = 0, ty = 0, intensity = 0
-
-        for (let r = 0; r < ripples.length; r++) {
-          const ripple = ripples[r]
-          const ageMs = now - ripple.born
-          if (ageMs < 0) continue
-          const age = ageMs * 0.001
-
-          const rx = dot.x - ripple.x
-          const ry = dot.y - ripple.y
-          const distSq = rx * rx + ry * ry
-          const waveFront = age * WAVE_SPEED
-          const maxReach = waveFront + WAVE_ENVELOPE
-          if (distSq > maxReach * maxReach) continue
-          const minReach = waveFront - WAVE_ENVELOPE
-          if (minReach > 0 && distSq < minReach * minReach) continue
-
-          const dist = Math.sqrt(distSq) || 0.0001
-          const fromFront = dist - waveFront
-
-          const lifeT = ageMs / WAVE_LIFETIME
-          const lifeFade = 1 - easeOutCubic(lifeT)
-          const distFade = Math.exp(-dist / (isCoarse ? 560 : 720))
-          const ringFade = Math.exp(-(fromFront * fromFront) / ENVELOPE_SIGMA2)
-
-          const phase = fromFront * INV_WAVE_LENGTH * TWO_PI
-          // Multi-harmonic crest — reads more like a lively water ring
-          const wave =
-            (Math.sin(phase) * HARMONIC_1 + Math.sin(phase * 2.1 + 0.35) * HARMONIC_2 + Math.sin(phase * 3.2) * HARMONIC_3) *
-            WAVE_AMPLITUDE * lifeFade * distFade * ringFade * ripple.strength
-
-          const invDist = 1 / dist
-          const nx = rx * invDist
-          const ny = ry * invDist
-          tx += nx * wave - ny * wave * TANGENT_MIX
-          ty += ny * wave + nx * wave * TANGENT_MIX
-          intensity = Math.max(intensity, Math.abs(ringFade * lifeFade * distFade))
-        }
-
-        let hoverGlow = 0
-        if (!isCoarse) {
-          const mdx = dot.x - mx
-          const mdy = dot.y - my
-          const mDistSq = mdx * mdx + mdy * mdy
-          if (mDistSq < HOVER_RADIUS * HOVER_RADIUS) {
-            const mDist = Math.sqrt(mDistSq) || 1
-            const proximity = 1 - mDist / HOVER_RADIUS
-            const ease = proximity * proximity * (3 - 2 * proximity)
-            hoverGlow = ease * HOVER_STRENGTH
-            const pullStrength = ease * 3.2
-            tx -= (mdx / mDist) * pullStrength
-            ty -= (mdy / mDist) * pullStrength
-            intensity = Math.max(intensity, ease)
-          }
-        }
-
-        const ax = (tx - dot.dx) * spring
-        const ay = (ty - dot.dy) * spring
-        dot.vx = (dot.vx + ax) * damp
-        dot.vy = (dot.vy + ay) * damp
-        dot.dx += dot.vx
-        dot.dy += dot.vy
-        dot.glow += (intensity - dot.glow) * Math.min(1, GLOW_FOLLOW * dt)
-
-        // Mobile: each dot lights when the ring passes, then fades on its own schedule
-        if (isCoarse) {
-          if (intensity > 0.02) {
-            const targetLit = Math.min(1, 0.4 + intensity * 1.7)
-            dot.lit += (targetLit - dot.lit) * Math.min(1, LIT_IN * dt)
-          } else {
-            dot.lit += (0 - dot.lit) * Math.min(1, LIT_OUT * dt)
-          }
-          if (dot.lit > 0.02) anyLit = true
-        }
-
-        const glow = Math.max(0, Math.min(1.6, dot.glow + hoverGlow * 0.28))
-        const reveal = isCoarse ? dot.lit : 1
-        const alpha = (baseAlpha + (peakAlpha - baseAlpha) * Math.min(1, glow * 1.35)) * reveal
-        if (alpha < 0.01) continue
-        const radius = DOT_RADIUS + glow * (isCoarse ? 2.5 : 1.6)
-
-        ctx.beginPath()
-        ctx.arc(dot.x + dot.dx, dot.y + dot.dy, radius, 0, TWO_PI)
-        ctx.fillStyle = `rgba(${rgb},${alpha})`
-        ctx.fill()
-      }
-
-      if (isCoarse && ripples.length === 0 && !anyLit) {
-        drawing = false
-        rafRef.current = null
-        resetDotsRest()
-        clearCanvas()
-        return
-      }
-
-      rafRef.current = requestAnimationFrame(draw)
-    }
-
-    const startDrawLoop = () => {
-      if (drawing) return
-      drawing = true
-      lastFrame = performance.now()
-      rafRef.current = requestAnimationFrame(draw)
+      PX = new Float32Array(dots.length)
+      PY = new Float32Array(dots.length)
+      EN = new Float32Array(dots.length)
     }
 
     const resize = () => {
-      const nextW = window.innerWidth
-      const nextH = window.innerHeight
-
-      // Mobile browser chrome show/hide fires resize and makes the page jump —
-      // ignore tiny height-only changes; only react to real orientation flips.
-      if (isCoarse && width > 0) {
-        const widthChanged = Math.abs(nextW - width) > 40
-        const heightChanged = Math.abs(nextH - height) > 120
-        if (!widthChanged && !heightChanged) return
-      }
-      dpr = Math.min(window.devicePixelRatio || 1, isCoarse ? 1.5 : 2)
-      width = nextW
-      height = nextH
-      canvas.width = width * dpr
-      canvas.height = height * dpr
-      canvas.style.width = '100%'
-      canvas.style.height = '100%'
+      const w = window.innerWidth
+      const h = window.innerHeight
+      // Mobile browser chrome show/hide fires resize — ignore small changes.
+      if (isCoarse && width > 0 && Math.abs(w - width) < 40 && Math.abs(h - height) < 120) return
+      const dpr = Math.min(window.devicePixelRatio || 1, isCoarse ? 1.5 : 2)
+      width = w
+      height = h
+      canvas.width = w * dpr
+      canvas.height = h * dpr
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+      field.resize(w, h)
       buildDots()
-      ripplesRef.current = []
-      if (isCoarse && !drawing) clearCanvas()
+      theme = null // mesh gradient spans the viewport
+      ctx.clearRect(0, 0, w, h)
     }
 
-    // ── Mobile: tap-only water drops (no follow, on-demand RAF) ────────────
-    if (isCoarse) {
-      const spawnTapRipple = (x, y) => {
-        const now = performance.now()
-        if (now - lastTapSpawn < 80) return
-        lastTapSpawn = now
-        spawnTapRipplePair(x, y)
-        startDrawLoop()
+    const drawShocks = (now, th) => {
+      for (let s = shocks.length - 1; s >= 0; s--) {
+        const shock = shocks[s]
+        // rAF timestamps can trail the event's performance.now() slightly
+        const age = Math.max(0, now - shock.born)
+        if (age > Math.max(SHOCK_LIFE, HUD_LIFE)) {
+          shocks.splice(s, 1)
+          continue
+        }
+        // Thin leading ring riding the wave front + a fainter echo behind it
+        if (age < SHOCK_LIFE) {
+          const t = age / SHOCK_LIFE
+          const fade = (1 - t) * (1 - t)
+          const r = age * WAVE_SPEED
+          ctx.strokeStyle = th.mesh
+          ctx.globalAlpha = fade * (th.isDark ? 0.75 : 0.55)
+          ctx.lineWidth = 1.2
+          ctx.beginPath()
+          ctx.arc(shock.x, shock.y, r + 4, 0, TWO_PI)
+          ctx.stroke()
+          ctx.globalAlpha = fade * 0.25
+          ctx.lineWidth = 0.8
+          ctx.beginPath()
+          ctx.arc(shock.x, shock.y, Math.max(0, r * 0.62), 0, TWO_PI)
+          ctx.stroke()
+        }
+        // HUD reticle: four ticks that open up, plus a coordinate readout
+        if (age < HUD_LIFE) {
+          const t = age / HUD_LIFE
+          const a = t < 0.15 ? t / 0.15 : 1 - (t - 0.15) / 0.85
+          const open = 6 + 10 * (1 - (1 - t) ** 3)
+          ctx.globalAlpha = a * 0.9
+          ctx.strokeStyle = th.accent
+          ctx.lineWidth = 1
+          ctx.beginPath()
+          for (let q = 0; q < 4; q++) {
+            const ang = q * (Math.PI / 2) + Math.PI / 4
+            const cx = Math.cos(ang), cy = Math.sin(ang)
+            ctx.moveTo(shock.x + cx * open, shock.y + cy * open)
+            ctx.lineTo(shock.x + cx * (open + 6), shock.y + cy * (open + 6))
+          }
+          ctx.stroke()
+          ctx.fillStyle = th.accent
+          ctx.fillRect(shock.x - 1, shock.y - 1, 2, 2)
+          ctx.font = '500 10px "Source Code Pro", ui-monospace, monospace'
+          ctx.fillStyle = `${th.hud}${(a * 0.75).toFixed(3)})`
+          ctx.fillText(
+            `${String(Math.round(shock.x)).padStart(4, '0')} · ${String(Math.round(shock.y)).padStart(4, '0')}`,
+            shock.x + open + 10,
+            shock.y - open - 4,
+          )
+        }
+      }
+      ctx.globalAlpha = 1
+    }
+
+    const draw = (now) => {
+      const elapsed = Math.min(100, now - lastFrame)
+      lastFrame = now
+      const k = elapsed / 16.67
+
+      // Fixed-step physics; render interpolates between the last two states.
+      acc += elapsed
+      let steps = 0
+      while (acc >= STEP_MS && steps < MAX_STEPS) {
+        field.step()
+        acc -= STEP_MS
+        steps++
+      }
+      if (steps === MAX_STEPS) acc = 0
+      const alphaT = acc / STEP_MS
+      const cur = field.cur
+      const prev = field.prev
+      const cols = field.cols
+      const hv = (i) => prev[i] + (cur[i] - prev[i]) * alphaT
+
+      const th = getTheme()
+      const { base, peak } = th
+      const levelScale = (ALEVELS - 1) / peak
+      const half = (HUES - 1) / 2
+      const hoverK = 1 - Math.pow(1 - HOVER_FOLLOW, k)
+      const litInK = 1 - Math.pow(1 - LIT_IN, k)
+      const litOutK = 1 - Math.pow(1 - LIT_OUT, k)
+      const mx = mouse.x, my = mouse.y
+      const hoverR2 = HOVER_RADIUS * HOVER_RADIUS
+      let busy = shocks.length > 0
+
+      ctx.clearRect(0, 0, width, height)
+
+      // ── Pass 1: surface → per-dot position, energy, colour bucket ──────
+      for (let d = 0; d < dots.length; d++) {
+        const dot = dots[d]
+        const i = dot.i
+        const h0 = hv(i)
+        const gx = hv(i + 1) - hv(i - 1)
+        const gy = hv(i + cols) - hv(i - cols)
+        const slope = Math.sqrt(gx * gx + gy * gy)
+        // Light from the top-left: slopes facing it brighten, others dim.
+        const light = -(gx + gy) * 0.7071
+
+        let sx = -gx * DISPLACE
+        let sy = -gy * DISPLACE
+        if (sx > MAX_SHIFT) sx = MAX_SHIFT; else if (sx < -MAX_SHIFT) sx = -MAX_SHIFT
+        if (sy > MAX_SHIFT) sy = MAX_SHIFT; else if (sy < -MAX_SHIFT) sy = -MAX_SHIFT
+
+        let wave = slope * SLOPE_GLOW + (light > 0 ? light * LIGHT_GLOW : 0)
+        if (wave > 1.4) wave = 1.4
+
+        // Soft lens around the cursor (desktop), eased per dot
+        if (!isCoarse) {
+          let hoverTarget = 0
+          const ddx = dot.x - mx, ddy = dot.y - my
+          const d2 = ddx * ddx + ddy * ddy
+          if (d2 < hoverR2) {
+            const p = 1 - Math.sqrt(d2) / HOVER_RADIUS
+            hoverTarget = p * p * (3 - 2 * p) * 0.7
+          }
+          const delta = hoverTarget - dot.glow
+          dot.glow += delta * hoverK
+          if (delta > 0.004 || delta < -0.004) busy = true
+        }
+
+        let reveal = 1
+        if (isCoarse) {
+          const target = wave > 0.07 ? Math.min(1, 0.3 + wave * 1.6) : 0
+          dot.lit += (target - dot.lit) * (target > dot.lit ? litInK : litOutK)
+          if (dot.lit > 0.01) busy = true
+          reveal = dot.lit
+        }
+
+        const glow = Math.min(1, wave + dot.glow)
+        const x = dot.x + sx
+        const y = dot.y + sy
+        PX[d] = x
+        PY[d] = y
+        EN[d] = glow * reveal
+
+        let alpha = (base + (peak - base) * glow) * reveal
+        if (light < 0) alpha *= 1 - Math.min(0.6, -light * SHADOW)
+        if (alpha < 0.01) continue
+
+        // Hue follows height: crest → cyan, trough → violet, flat → lavender
+        let hn = h0 * HUE_GAIN
+        if (hn > 1) hn = 1; else if (hn < -1) hn = -1
+        const hue = Math.round(half + hn * half * Math.min(1, glow * 2))
+        const level = Math.min(ALEVELS - 1, Math.round(alpha * levelScale))
+        const radius = DOT_RADIUS + glow * (isCoarse ? 2.1 : 1.4)
+        dotBuckets[hue * ALEVELS + level].push(x, y, radius)
+        if (glow > HALO_MIN) halos.push(hue, x, y, glow * reveal)
       }
 
-      const onTouchStart = (e) => {
-        // Multi-touch (e.g. pinch) — never splash
-        if (e.touches.length !== 1) return
-        const t = e.touches[0]
-        // Splash immediately on finger-down — don't wait to see if it turns
-        // into a scroll/swipe, so the ripple always shows on touch.
-        spawnTapRipple(t.clientX, t.clientY)
+      // ── Pass 2: wireframe mesh between energetic neighbours ────────────
+      const meshScale = (MLEVELS - 1) / (1 - MESH_MIN)
+      for (let d = 0; d < dots.length; d++) {
+        const e = EN[d]
+        if (e < MESH_MIN) continue
+        const col = d % dotCols
+        if (col < dotCols - 1) {
+          const e2 = Math.min(e, EN[d + 1])
+          if (e2 >= MESH_MIN) meshBuckets[Math.round((e2 - MESH_MIN) * meshScale)].push(PX[d], PY[d], PX[d + 1], PY[d + 1])
+        }
+        const below = d + dotCols
+        if (below < dots.length) {
+          const e2 = Math.min(e, EN[below])
+          if (e2 >= MESH_MIN) meshBuckets[Math.round((e2 - MESH_MIN) * meshScale)].push(PX[d], PY[d], PX[below], PY[below])
+        }
+      }
+      ctx.strokeStyle = th.mesh
+      ctx.lineWidth = 0.6
+      for (let l = 0; l < MLEVELS; l++) {
+        const b = meshBuckets[l]
+        if (b.length === 0) continue
+        ctx.globalAlpha = th.meshAlpha * ((l + 1) / MLEVELS) ** 1.4
+        ctx.beginPath()
+        for (let j = 0; j < b.length; j += 4) {
+          ctx.moveTo(b[j], b[j + 1])
+          ctx.lineTo(b[j + 2], b[j + 3])
+        }
+        ctx.stroke()
+        b.length = 0
       }
 
-      // Click fallback (and debounce against touchstart → click double fire)
-      const onClick = (e) => {
-        const now = performance.now()
-        if (now - lastTapSpawn < TAP_CLICK_DEBOUNCE) return
-        spawnTapRipple(e.clientX, e.clientY)
+      // ── Pass 3: bloom on bright crests ─────────────────────────────────
+      if (halos.length) {
+        if (th.isDark) ctx.globalCompositeOperation = 'lighter'
+        for (let j = 0; j < halos.length; j += 4) {
+          const g = halos[j + 3]
+          const size = 8 + g * 16
+          ctx.globalAlpha = th.haloAlpha * (g - HALO_MIN) / (1 - HALO_MIN)
+          ctx.drawImage(th.sprites[halos[j]], halos[j + 1] - size / 2, halos[j + 2] - size / 2, size, size)
+        }
+        ctx.globalCompositeOperation = 'source-over'
+        ctx.globalAlpha = 1
+        halos.length = 0
       }
 
-      const onOrientation = () => { setTimeout(resize, 250) }
-      const onTheme = () => {
-        colorCache.theme = ''
-        if (!drawing) clearCanvas()
+      // ── Pass 4: dots, one path + fill per (hue, alpha) bucket ──────────
+      for (let s = 0; s < dotBuckets.length; s++) {
+        const b = dotBuckets[s]
+        if (b.length === 0) continue
+        ctx.beginPath()
+        for (let j = 0; j < b.length; j += 3) {
+          ctx.moveTo(b[j] + b[j + 2], b[j + 1])
+          ctx.arc(b[j], b[j + 1], b[j + 2], 0, TWO_PI)
+        }
+        ctx.fillStyle = th.styles[s]
+        ctx.fill()
+        b.length = 0
       }
-      const themeObs = new MutationObserver(onTheme)
 
-      resize()
-      window.addEventListener('orientationchange', onOrientation)
-      window.addEventListener('resize', resize, { passive: true })
-      window.addEventListener('touchstart', onTouchStart, { passive: true })
-      window.addEventListener('click', onClick, { passive: true })
-      themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
+      // ── Pass 5: shock rings + HUD ──────────────────────────────────────
+      if (shocks.length) drawShocks(now, th)
 
-      return () => {
-        themeObs.disconnect()
-        window.removeEventListener('orientationchange', onOrientation)
-        window.removeEventListener('resize', resize)
-        window.removeEventListener('touchstart', onTouchStart)
-        window.removeEventListener('click', onClick)
-        if (rafRef.current) cancelAnimationFrame(rafRef.current)
+      const still = field.peak < QUIET
+      if (still && !busy && now - lastInput > 300) {
+        // Water is flat: zero the residue so the next frame starts clean,
+        // and idle until the next input.
+        field.clear()
+        if (isCoarse) ctx.clearRect(0, 0, width, height)
         drawing = false
-        ripplesRef.current = []
-      }
-    }
-
-    // ── Desktop: path ripples + continuous RAF ────────────────────────────
-    const spawnAlongPath = (x, y, strength) => {
-      const mouse = mouseRef.current
-      const lx = mouse.lastX
-      const ly = mouse.lastY
-      if (lx < -9000) {
-        spawnRipple(x, y, strength)
-        mouse.lastX = x
-        mouse.lastY = y
-        mouse.lastSpawn = performance.now()
+        raf = null
         return
       }
-
-      const dx = x - lx
-      const dy = y - ly
-      const dist = Math.hypot(dx, dy)
-      if (dist < 2) return
-
-      const steps = Math.max(1, Math.floor(dist / SPAWN_GAP))
-      const stepStrength = strength * Math.min(1, 0.55 + dist / 220)
-      for (let i = 1; i <= steps; i++) {
-        const t = i / steps
-        spawnRipple(lx + dx * t, ly + dy * t, stepStrength * (0.55 + 0.45 * t))
-      }
-      mouse.lastX = x
-      mouse.lastY = y
-      mouse.lastSpawn = performance.now()
+      raf = requestAnimationFrame(draw)
     }
 
+    const start = () => {
+      lastInput = performance.now()
+      if (drawing) return
+      drawing = true
+      lastFrame = performance.now()
+      acc = 0
+      raf = requestAnimationFrame(draw)
+    }
+
+    const drop = (x, y, strength = 1) => {
+      field.press(x, y, DROP_RADIUS, DROP_DEPTH * strength, 1)
+      shocks.push({ x, y, born: performance.now() })
+      if (shocks.length > 6) shocks.shift()
+      start()
+    }
+
+    // Cursor wake: stamp small velocity kicks along the travelled path.
+    // Strength scales with speed and saturates where the water is already
+    // deep, so moving at wave speed can't pile up a huge bow wave.
     const onMouseMove = (e) => {
-      mouseRef.current.x = e.clientX
-      mouseRef.current.y = e.clientY
+      const x = e.clientX, y = e.clientY
       const now = performance.now()
-      const moved = Math.hypot(
-        e.clientX - mouseRef.current.lastX,
-        e.clientY - mouseRef.current.lastY,
-      )
-      if (moved >= SPAWN_GAP || now - mouseRef.current.lastSpawn > SPAWN_INTERVAL) {
-        spawnAlongPath(e.clientX, e.clientY, 0.8)
+      mouse.x = x
+      mouse.y = y
+      if (mouse.px < -9000) {
+        mouse.px = x
+        mouse.py = y
+        mouse.t = now
+        start()
+        return
       }
+      const dx = x - mouse.px, dy = y - mouse.py
+      const dist = Math.hypot(dx, dy)
+      const speed = dist / Math.max(8, now - mouse.t) // px/ms
+      const speedF = Math.min(1, Math.max(0.5, speed / 0.8))
+      let travelled = mouse.travel + dist
+      let along = WAKE_SPACING - mouse.travel
+      while (travelled >= WAKE_SPACING && dist > 0) {
+        const t = Math.min(1, along / dist)
+        const sx = mouse.px + dx * t, sy = mouse.py + dy * t
+        const sat = Math.max(0, 1 - Math.abs(field.heightAt(sx, sy)) / WAKE_SATURATION)
+        field.press(sx, sy, CELL * 1.8, WAKE_DEPTH * speedF * sat, 0)
+        travelled -= WAKE_SPACING
+        along += WAKE_SPACING
+      }
+      mouse.travel = travelled
+      mouse.px = x
+      mouse.py = y
+      mouse.t = now
+      start()
     }
-    const onMouseDown = (e) => {
-      spawnRipple(e.clientX, e.clientY, 1.85)
+    const onMouseLeave = () => {
+      mouse.x = mouse.y = mouse.px = mouse.py = -9999
+      mouse.travel = 0
+      start()
     }
+    const onMouseDown = (e) => drop(e.clientX, e.clientY, 1)
+
+    // Mobile: splash on finger-down; click is a fallback, debounced.
+    const onTouchStart = (e) => {
+      if (e.touches.length !== 1) return
+      const now = performance.now()
+      if (now - lastTap < 80) return
+      lastTap = now
+      drop(e.touches[0].clientX, e.touches[0].clientY, 1)
+    }
+    const onClick = (e) => {
+      const now = performance.now()
+      if (now - lastTap < 420) return
+      lastTap = now
+      drop(e.clientX, e.clientY, 1)
+    }
+
+    const onResize = () => {
+      resize()
+      if (!isCoarse) start()
+    }
+    const onOrientation = () => setTimeout(onResize, 250)
+    const themeObs = new MutationObserver(() => {
+      theme = null
+      if (!isCoarse) start()
+    })
 
     resize()
-    window.addEventListener('resize', resize, { passive: true })
-    window.addEventListener('mousemove', onMouseMove, { passive: true })
-    window.addEventListener('mousedown', onMouseDown)
-    startDrawLoop()
+    window.addEventListener('resize', onResize, { passive: true })
+    themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
+    if (isCoarse) {
+      window.addEventListener('orientationchange', onOrientation)
+      window.addEventListener('touchstart', onTouchStart, { passive: true })
+      window.addEventListener('click', onClick, { passive: true })
+    } else {
+      window.addEventListener('mousemove', onMouseMove, { passive: true })
+      document.documentElement.addEventListener('mouseleave', onMouseLeave)
+      window.addEventListener('mousedown', onMouseDown)
+      start()
+    }
 
     return () => {
-      window.removeEventListener('resize', resize)
+      themeObs.disconnect()
+      window.removeEventListener('resize', onResize)
+      window.removeEventListener('orientationchange', onOrientation)
+      window.removeEventListener('touchstart', onTouchStart)
+      window.removeEventListener('click', onClick)
       window.removeEventListener('mousemove', onMouseMove)
+      document.documentElement.removeEventListener('mouseleave', onMouseLeave)
       window.removeEventListener('mousedown', onMouseDown)
-      if (rafRef.current) cancelAnimationFrame(rafRef.current)
+      if (raf) cancelAnimationFrame(raf)
       drawing = false
     }
   }, [])
@@ -465,9 +592,7 @@ function VBCodeBackground() {
 function ScrollReveal({ children, direction = 'up', delay = 0, className = '' }) {
   const ref = useRef(null)
   const inView = useInView(ref, { once: true, margin: '-40px' })
-  const isCoarse =
-    typeof window !== 'undefined' &&
-    (window.matchMedia('(max-width: 768px)').matches || window.matchMedia('(pointer: coarse)').matches)
+  const isCoarse = IS_COARSE
 
   const variants = {
     hidden: isCoarse
@@ -486,7 +611,7 @@ function ScrollReveal({ children, direction = 'up', delay = 0, className = '' })
   }
 
   return (
-    <motion.div
+    <m.div
       ref={ref}
       initial="hidden"
       animate={inView ? 'visible' : 'hidden'}
@@ -494,11 +619,44 @@ function ScrollReveal({ children, direction = 'up', delay = 0, className = '' })
       className={className}
     >
       {children}
-    </motion.div>
+    </m.div>
   )
 }
 
 // ─── AI E2E Coding Window ──────────────────────────────────────────────────
+const PIPELINE_STEPS = [
+  { label: '意图对齐', color: '#7c5cff' },
+  { label: '规格定义', color: '#a855f7' },
+  { label: '并行构建', color: '#06b6d4' },
+  { label: '自动验证', color: '#10b981' },
+  { label: '发布观测', color: '#f59e0b' },
+]
+
+const STEP_TIMINGS = [760, 820, 700, 640, 820]
+
+// Agentic delivery loop: humans own intent & judgement, a fleet of agents owns
+// execution & verification, and production signals flow back into the spec.
+const PIPELINE_LOGS = [
+  { step: 0, text: '编排智能体启动 — 加载代码库、AGENTS.md 与团队约定，建立项目记忆', meta: 'context.load', type: 'system' },
+  { step: 0, text: '与业务方对话澄清意图 — 提炼 3 个业务目标、5 条约束与明确的非目标', meta: 'intent.sync', type: 'info' },
+  { step: 0, text: '人工关卡 ✓ 产品负责人确认目标、边界与成功指标', meta: 'human.gate', type: 'success' },
+  { step: 1, text: '规格智能体起草可执行规格 — 用户故事 → 验收标准 → 接口契约', meta: 'spec.md', type: 'system' },
+  { step: 1, text: '验收标准编译为测试与评测集 — 38 条 Given/When/Then + 6 组 eval', meta: 'tests-first', type: 'info' },
+  { step: 1, text: '架构决策记录 ADR-007 — 数据模型、权限边界与回滚策略', meta: 'adr.write', type: 'info' },
+  { step: 1, text: '规格锁定 — 成为唯一事实来源，后续代码全部由此派生', meta: 'spec.lock', type: 'success' },
+  { step: 2, text: '任务图拆解为 9 个子任务 — 分派给 6 个智能体，在隔离沙箱中并行执行', meta: 'fan-out×6', type: 'system' },
+  { step: 2, text: '前端 · 服务端 · 数据迁移 · 基础设施同时推进，经 MCP 调用设计稿与内部 API', meta: 'mcp.tools', type: 'info' },
+  { step: 2, text: '智能体自测循环 — 编写 → 运行 → 修复，测试由红转绿 38/38', meta: 'tdd.loop', type: 'info' },
+  { step: 2, text: '9 个 PR 就绪 — 每个变更附意图说明、风险摘要与对应规格条目', meta: 'pr×9', type: 'success' },
+  { step: 3, text: '审查智能体交叉评审 — 正确性、安全、性能三路独立审查', meta: 'review×3', type: 'system' },
+  { step: 3, text: '发现 1 处越权访问边界 — 自动生成修复并补充回归用例', meta: 'fix.authz', type: 'info' },
+  { step: 3, text: 'E2E · 视觉回归 · 评测集全部通过 — 覆盖率 94%，eval 得分 0.97', meta: 'evals.pass', type: 'success' },
+  { step: 3, text: '人工关卡 ✓ 工程师审阅意图与风险，而不是逐行读代码', meta: 'human.gate', type: 'success' },
+  { step: 4, text: '渐进式发布 — 特性开关 5% → 25% → 100%，异常指标自动回滚', meta: 'canary', type: 'system' },
+  { step: 4, text: '生产环境上线 — SLO 正常，供应链签名与 SBOM 已归档', meta: 'prod.live', type: 'success' },
+  { step: 4, text: '线上信号回流 — 用户行为与错误自动转为下一轮规格变更提案', meta: 'loop→spec', type: 'info' },
+]
+
 function AICodingWindow() {
   const [activeStep, setActiveStep] = useState(0)
   const [visibleLines, setVisibleLines] = useState([])
@@ -506,40 +664,7 @@ function AICodingWindow() {
   const timerRef = useRef(null)
   const logContainerRef = useRef(null)
   const runIdRef = useRef(0)
-
-  const steps = [
-    { label: '需求分析', color: '#7c5cff' },
-    { label: '产品设计', color: '#a855f7' },
-    { label: '工程实现', color: '#06b6d4' },
-    { label: '质量保障', color: '#10b981' },
-    { label: '部署上线', color: '#f59e0b' },
-  ]
-
-  const stepTimings = [720, 900, 640, 560, 820]
-
-  const allLogs = [
-    { step: 0, text: 'AI Agent 启动 — 接入企业需求会话，建立上下文窗口与约束边界', meta: 'agent.init', type: 'system' },
-    { step: 0, text: '解析需求文档 v2.3 — 识别 3 个核心模块、7 个接口契约、14 条验收标准', meta: 'prd.parse', type: 'info' },
-    { step: 0, text: '竞品与场景分析完成 — 生成结构化 PRD，并标注优先级与风险项', meta: 'prd.draft', type: 'success' },
-    { step: 0, text: '需求结构化完成 — 输出 12 条用户故事 + 验收用例矩阵，待人工确认', meta: 'stories×12', type: 'success' },
-    { step: 1, text: '设计智能体启动 — 基于用户旅程拆解页面流、状态机与交互边界', meta: 'design.boot', type: 'system' },
-    { step: 1, text: '高保真原型生成 — Figma 结构映射到 React 组件树与路由骨架', meta: 'figma→react', type: 'info' },
-    { step: 1, text: '设计令牌同步 — 颜色 / 间距 / 字号校验通过，组件库一致性锁定', meta: 'tokens.ok', type: 'success' },
-    { step: 1, text: '可用性快速评估完成 — 关键路径减少 2 步，关键 CTA 对比度达标', meta: 'ux.check', type: 'success' },
-    { step: 2, text: '代码生成引擎启动 — 目标栈 React + Vite + 云原生服务分层', meta: 'codegen', type: 'system' },
-    { step: 2, text: '组件树与 API 层构建中 — 前端 64% · 服务端 51% · 契约对齐中', meta: 'build 64%', type: 'info' },
-    { step: 2, text: '全栈代码生成完成 — 187 files / 12,430 LOC，模块边界与依赖图已写入', meta: '187 files', type: 'info' },
-    { step: 2, text: 'AI Code Review 通过 — 0 critical / 2 suggestion，安全扫描无阻断项', meta: 'review.ok', type: 'success' },
-    { step: 3, text: '测试智能体启动 — 自动补齐单元、集成与端到端回归用例', meta: 'qa.boot', type: 'system' },
-    { step: 3, text: '单元测试全部通过 — 246/246 green，关键路径断言覆盖完成', meta: 'unit 246', type: 'success' },
-    { step: 3, text: 'E2E 回归通过 — 32/32 scenarios · 覆盖率 94.2% · 冒烟门禁开启', meta: 'e2e 94.2%', type: 'success' },
-    { step: 3, text: '智能缺陷修复完成 — 捕获 2 个边缘态并自动提交热修补丁', meta: 'fix×2', type: 'info' },
-    { step: 4, text: 'CI/CD 流水线触发 — 构建多架构生产镜像并执行供应连签名', meta: 'ci.trigger', type: 'system' },
-    { step: 4, text: '镜像构建与推送完成 — registry 校验通过，版本标签 v2.3.1-prod', meta: 'image.push', type: 'info' },
-    { step: 4, text: 'K8s 滚动更新进行中 — 金丝雀 10% → 50% → 100%，流量无损切换', meta: 'rollout', type: 'info' },
-    { step: 4, text: '部署成功 — 健康检查全部通过，生产环境已接管真实流量', meta: 'prod.live', type: 'success' },
-    { step: 4, text: 'AI 监控激活 — 追踪 200+ 指标：延迟、错误率、饱和度与业务漏斗', meta: 'otel.on', type: 'success' },
-  ]
+  const rootRef = useRef(null)
 
   useEffect(() => {
     const el = logContainerRef.current
@@ -547,37 +672,57 @@ function AICodingWindow() {
   }, [visibleLines])
 
   useEffect(() => {
-    const isCoarse =
-      window.matchMedia('(max-width: 768px)').matches ||
-      window.matchMedia('(pointer: coarse)').matches
-
     let cancelled = false
     let index = 0
     const runId = ++runIdRef.current
     // Mobile: slower cadence — progress still moves, fewer React updates while scrolling
-    const mobileScale = isCoarse ? 1.35 : 1
+    const mobileScale = IS_COARSE ? 1.35 : 1
+
+    // Pause the log loop while the window is off-screen or the tab is hidden —
+    // no point re-rendering something nobody can see.
+    let offscreen = false
+    let pending = null
+    const isPaused = () => offscreen || document.hidden
+    const schedule = (fn, delay) => {
+      timerRef.current = setTimeout(() => {
+        if (isPaused()) pending = fn
+        else fn()
+      }, delay)
+    }
+    const maybeResume = () => {
+      if (!pending || isPaused()) return
+      const fn = pending
+      pending = null
+      fn()
+    }
+    const io = new IntersectionObserver(([entry]) => {
+      offscreen = !entry.isIntersecting
+      maybeResume()
+    })
+    if (rootRef.current) io.observe(rootRef.current)
+    document.addEventListener('visibilitychange', maybeResume)
 
     const resetAndLoop = () => {
       if (cancelled || runId !== runIdRef.current) return
       setDone(true)
-      timerRef.current = setTimeout(() => {
+      schedule(() => {
         if (cancelled || runId !== runIdRef.current) return
         setDone(false)
         setVisibleLines([])
         setActiveStep(0)
         index = 0
-        timerRef.current = setTimeout(addNextLine, 600)
+        schedule(addNextLine, 600)
       }, 2200)
     }
 
     const addNextLine = () => {
       if (cancelled || runId !== runIdRef.current) return
-      if (index >= allLogs.length) {
+      if (index >= PIPELINE_LOGS.length) {
         resetAndLoop()
         return
       }
-      const log = allLogs[index]
-      if (index === 0 || allLogs[index - 1].step !== log.step) {
+      const log = PIPELINE_LOGS[index]
+      if (index === 0 || PIPELINE_LOGS[index - 1].step !== log.step) {
         setActiveStep(log.step)
       }
       setVisibleLines((prev) => [
@@ -589,22 +734,25 @@ function AICodingWindow() {
         },
       ])
       index += 1
-      const delay = Math.round((stepTimings[log.step] ?? 700) * mobileScale)
-      timerRef.current = setTimeout(addNextLine, delay)
+      const delay = Math.round((STEP_TIMINGS[log.step] ?? 700) * mobileScale)
+      schedule(addNextLine, delay)
     }
 
-    timerRef.current = setTimeout(addNextLine, 400)
+    schedule(addNextLine, 400)
     return () => {
       cancelled = true
+      io.disconnect()
+      document.removeEventListener('visibilitychange', maybeResume)
       if (timerRef.current) clearTimeout(timerRef.current)
     }
   }, [])
 
-  const progress = Math.round(((activeStep + (done ? 1 : 0.35)) / steps.length) * 100)
+  const progress = Math.round(((activeStep + (done ? 1 : 0.35)) / PIPELINE_STEPS.length) * 100)
   const clampedProgress = Math.min(100, Math.max(8, progress))
 
   return (
-    <motion.div
+    <m.div
+      ref={rootRef}
       className="ai-pipeline"
       initial={{ opacity: 0, y: 16 }}
       animate={{ opacity: 1, y: 0 }}
@@ -650,7 +798,8 @@ function AICodingWindow() {
             <span className="hero-em">Faster</span>
           </h1>
           <p className="ai-pipeline-hero-tagline">
-            让每一个想法，更快成为可交付的软件。
+            <span className="nowrap-phrase">你定义意图，智能体集群负责交付</span>
+            <span className="nowrap-phrase">——规格驱动、自动验证、持续进化。</span>
           </p>
           <div className="ai-pipeline-hero-stats">
             <span><CountUp value={10} suffix="×" /> 更快交付</span>
@@ -669,8 +818,8 @@ function AICodingWindow() {
             <div className="ai-pipeline-header-left">
               <span className="ai-pipeline-dots" aria-hidden="true"><i /><i /><i /></span>
               <div className="ai-pipeline-heading">
-                <span className="ai-pipeline-title">AI E2E Pipeline</span>
-                <span className="ai-pipeline-sub">zzyet.com · end-to-end delivery</span>
+                <span className="ai-pipeline-title">Agentic Delivery Loop</span>
+                <span className="ai-pipeline-sub">zzyet.com · spec → agents → verify → ship</span>
               </div>
             </div>
             <div className="ai-pipeline-header-right">
@@ -686,7 +835,7 @@ function AICodingWindow() {
           </div>
 
           <ol className="ai-pipeline-timeline" aria-label="交付阶段">
-            {steps.map((step, i) => (
+            {PIPELINE_STEPS.map((step, i) => (
               <li
                 key={step.label}
                 className={`ai-pipeline-node${i < activeStep || done ? ' done' : ''}${i === activeStep && !done ? ' active' : ''}`}
@@ -694,7 +843,7 @@ function AICodingWindow() {
               >
                 <span className="ai-pipeline-node-index">{String(i + 1).padStart(2, '0')}</span>
                 <span className="ai-pipeline-node-label">{step.label}</span>
-                {i < steps.length - 1 && <span className="ai-pipeline-node-link" />}
+                {i < PIPELINE_STEPS.length - 1 && <span className="ai-pipeline-node-link" />}
               </li>
             ))}
           </ol>
@@ -705,7 +854,7 @@ function AICodingWindow() {
       <div className="ai-pipeline-continued">
         <div className="ai-pipeline-log vb-log-scroll" id="pipeline-log" ref={logContainerRef}>
           {visibleLines.map((log, i) => (
-            <motion.div
+            <m.div
               key={`${log.step}-${i}-${log.text}`}
               className={`ai-pipeline-line type-${log.type}`}
               initial={{ opacity: 0 }}
@@ -717,18 +866,18 @@ function AICodingWindow() {
               </span>
               <span className="ai-pipeline-line-text">{log.text}</span>
               <span className="ai-pipeline-line-meta">{log.meta}</span>
-            </motion.div>
+            </m.div>
           ))}
           {!done && <span className="ai-pipeline-cursor" />}
         </div>
 
         <div className="ai-pipeline-footer">
-          <span>{done ? '交付完成' : `当前阶段 · ${steps[activeStep].label}`}</span>
+          <span>{done ? '交付完成 · 信号回流下一轮' : `当前阶段 · ${PIPELINE_STEPS[activeStep].label}`}</span>
           <span>{visibleLines.length} events</span>
-          <span>latency 12ms</span>
+          <span>6 agents · 2 human gates</span>
         </div>
       </div>
-    </motion.div>
+    </m.div>
   )
 }
 
@@ -777,9 +926,9 @@ function Navbar() {
           造翼科技
         </a>
         <ul className={`nav-links ${menuOpen ? 'open' : ''}`}>
-          <li><a href="#pipeline" onClick={() => setMenuOpen(false)}>全流程</a></li>
+          <li><a href="#pipeline" onClick={() => setMenuOpen(false)}>交付闭环</a></li>
           <li><a href="#advantages" onClick={() => setMenuOpen(false)}>AI 优势</a></li>
-          <li><a href="#value" onClick={() => setMenuOpen(false)}>端到端价值</a></li>
+          <li><a href="#value" onClick={() => setMenuOpen(false)}>新范式</a></li>
           <li><a href="#compare" onClick={() => setMenuOpen(false)}>对比</a></li>
           <li><a href="#cta" onClick={() => setMenuOpen(false)}>联系</a></li>
         </ul>
@@ -863,7 +1012,7 @@ function Hero() {
   return (
     <section className="hero hero-minimal">
       <div className="hero-scrim" />
-      <motion.div className="hero-glow" style={{ x: orb1X, y: orb1Y }} />
+      <m.div className="hero-glow" style={{ x: orb1X, y: orb1Y }} />
       <div className="hero-aurora" aria-hidden="true">
         <span className="hero-aurora-blob b1" />
         <span className="hero-aurora-blob b2" />
@@ -876,8 +1025,8 @@ function Hero() {
         </div>
       </div>
 
-      <a href="#pipeline" className="hero-scroll-cue" aria-label="向下查看交付全流程">
-        <span>交付全流程</span>
+      <a href="#pipeline" className="hero-scroll-cue" aria-label="向下查看智能体交付闭环">
+        <span>交付闭环</span>
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M3 6L8 11L13 6" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"/></svg>
       </a>
     </section>
@@ -886,11 +1035,11 @@ function Hero() {
 
 // ─── Pipeline ────────────────────────────────────────────────────────────────
 const pipelineSteps = [
-  { step: '01', title: '需求分析', desc: 'AI 对话式需求挖掘，自动生成 PRD 与用户故事', ai: 'AI 辅助访谈 + 竞品分析 + 需求结构化', color: '#7c5cff', accent: 'rgba(124,92,255,0.10)', icon: '📋' },
-  { step: '02', title: '产品设计', desc: 'AI 生成高保真原型与交互方案，快速验证产品假设', ai: 'AI 原型生成 + 设计系统 + 可用性评估', color: '#a855f7', accent: 'rgba(168,85,247,0.10)', icon: '🎨' },
-  { step: '03', title: '工程实现', desc: 'AI 编码助手全栈开发，自动生成测试与文档', ai: 'AI 编码 + 代码审查 + 自动化文档', color: '#06b6d4', accent: 'rgba(6,182,212,0.10)', icon: '⚡' },
-  { step: '04', title: '质量保障', desc: 'AI 驱动全维度测试，智能缺陷检测与自动修复', ai: 'AI 测试生成 + 智能回归 + 自动修复', color: '#10b981', accent: 'rgba(16,185,129,0.10)', icon: '🔍' },
-  { step: '05', title: '部署上线', desc: '一键部署，AI 监控运维，持续优化迭代', ai: 'AI 部署编排 + 智能监控 + 自动扩缩', color: '#f59e0b', accent: 'rgba(245,158,11,0.10)', icon: '🚀' },
+  { step: '01', title: '意图对齐', desc: '与业务方对话澄清目标、约束与非目标，智能体同步加载代码库与领域上下文', ai: '上下文工程 + 项目记忆 + 人工确认', color: '#7c5cff', accent: 'rgba(124,92,255,0.10)', icon: '🎯' },
+  { step: '02', title: '规格定义', desc: '需求写成可执行规格：验收标准即测试、接口即契约，规格成为唯一事实来源', ai: 'Spec-Driven + 测试先行 + ADR', color: '#a855f7', accent: 'rgba(168,85,247,0.10)', icon: '📐' },
+  { step: '03', title: '并行构建', desc: '任务图拆解后分派给多个智能体，在隔离沙箱中并行编码、自测、提交 PR', ai: '多智能体编排 + 沙箱 + MCP 工具', color: '#06b6d4', accent: 'rgba(6,182,212,0.10)', icon: '⚡' },
+  { step: '04', title: '自动验证', desc: '审查智能体交叉评审，测试、评测集与安全扫描作为合并门禁，人只审意图与风险', ai: 'Agent Review + Evals + 安全门禁', color: '#10b981', accent: 'rgba(16,185,129,0.10)', icon: '🛡️' },
+  { step: '05', title: '发布观测', desc: '特性开关渐进发布、异常自动回滚，线上信号回流驱动下一轮规格迭代', ai: '渐进发布 + 可观测性 + 反馈回流', color: '#f59e0b', accent: 'rgba(245,158,11,0.10)', icon: '🔁' },
 ]
 
 function Pipeline() {
@@ -899,20 +1048,20 @@ function Pipeline() {
       <div className="section-glow" aria-hidden="true" />
       <div className="container">
         <ScrollReveal>
-          <span className="badge">全流程覆盖</span>
+          <span className="badge">智能体交付闭环</span>
           <h2 className="section-title" style={{ marginTop: 16 }}>
-            AI 驱动的<span className="gradient-text">端到端</span>开发管线
+            规格驱动的<span className="gradient-text">端到端</span>交付闭环
           </h2>
           <p className="section-subtitle">
-            从想法诞生到产品上线，AI 贯穿每一个环节，消除传统流程中的信息断层与效率损耗。
+            不是在旧流程的每一步加一个 AI 助手，而是重建流程本身：人负责意图与判断，智能体集群负责实现与验证，线上信号自动回流成为下一轮规格。
           </p>
         </ScrollReveal>
 
         {/* Horizontal pipeline cards */}
         <div className="pipeline-grid" style={{ marginTop: 60 }}>
           {pipelineSteps.map((item, i) => (
-            <ScrollReveal key={item.step} delay={i * 0.12}>
-              <motion.div
+            <ScrollReveal key={item.step} delay={i * 0.12} className="pipeline-cell">
+              <m.div
                 className="pipeline-card"
                 whileHover={{ y: -6, boxShadow: `0 12px 40px -12px ${item.color}40` }}
                 transition={{ duration: 0.3 }}
@@ -969,10 +1118,20 @@ function Pipeline() {
                   </svg>
                   {item.ai}
                 </span>
-              </motion.div>
+              </m.div>
             </ScrollReveal>
           ))}
         </div>
+
+        <ScrollReveal delay={0.2}>
+          <div className="pipeline-loop-note">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M3 12a9 9 0 0 1 15.5-6.2L21 8"/><path d="M21 3v5h-5"/>
+              <path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 21v-5h5"/>
+            </svg>
+            <span>05 → 01 持续循环：每次上线都让规格、测试与项目记忆更完整，下一轮交付更快、更准。</span>
+          </div>
+        </ScrollReveal>
       </div>
     </section>
   )
@@ -980,9 +1139,9 @@ function Pipeline() {
 
 // ─── Advantage Cards ─────────────────────────────────────────────────────────
 const advantages = [
-  { number: '10×', label: '开发速度提升', desc: 'AI 并行处理需求、设计、编码、测试，交付周期从天缩短到小时', color: 'var(--accent)' },
-  { number: '92%', label: '缺陷率降低', desc: 'AI 全维度自动测试与智能代码审查，在源头拦截缺陷', color: 'var(--teal)' },
-  { number: '60%', label: '开发成本降低', desc: '减少重复性人工投入，团队聚焦高价值创意与决策', color: 'var(--violet)' },
+  { number: '10×', label: '交付速度提升', desc: '多个智能体并行、异步工作，人只在关键关卡决策，交付周期从“月”缩短到“天”', color: 'var(--accent)' },
+  { number: '92%', label: '缺陷合并前拦截', desc: '测试先行 + 多路审查智能体 + 评测门禁，缺陷在进入主干之前就被发现并修复', color: 'var(--teal)' },
+  { number: '60%', label: '开发成本降低', desc: '精干的工程团队驾驭智能体集群，人力集中在架构、产品判断与质量把关', color: 'var(--violet)' },
 ]
 
 function AdvantageCards() {
@@ -1005,7 +1164,7 @@ function AdvantageCards() {
         }}>
           {advantages.map((item, i) => (
             <ScrollReveal key={item.label} delay={i * 0.15}>
-              <motion.div
+              <m.div
                 className="card"
                 whileHover={{ y: -6, boxShadow: 'var(--shadow-glow)' }}
                 transition={{ duration: 0.3 }}
@@ -1020,7 +1179,7 @@ function AdvantageCards() {
                 <p style={{ color: 'var(--text-body)', fontSize: 14, lineHeight: 1.7 }}>
                   {item.desc}
                 </p>
-              </motion.div>
+              </m.div>
             </ScrollReveal>
           ))}
         </div>
@@ -1034,13 +1193,28 @@ const values = [
   {
     icon: (
       <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-        <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/>
+        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+        <polyline points="14 2 14 8 20 8"/>
+        <line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/>
       </svg>
     ),
-    title: '零信息损耗',
-    desc: 'AI 统一管理需求到上线的全部信息，告别文档孤岛与沟通失真，确保每一行代码都可追溯至用户真实需求。',
+    title: '规格即源代码',
+    desc: '规格、验收标准与架构决策是唯一事实来源。需求变化先改规格，代码随之再生成——每一行代码都能追溯到业务意图。',
     color: '#7c5cff',
     gradient: 'linear-gradient(135deg, #7c5cff, #a78bfa)',
+  },
+  {
+    icon: (
+      <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+        <circle cx="12" cy="5" r="2.5"/>
+        <circle cx="5" cy="19" r="2.5"/><circle cx="12" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/>
+        <path d="M12 7.5v9M12 10l-6 6.6M12 10l6 6.6"/>
+      </svg>
+    ),
+    title: '人定方向，智能体执行',
+    desc: '工程师从“写代码的人”升级为“智能体的编排者”：定义目标、设置关卡、做关键判断，把执行交给并行工作的智能体集群。',
+    color: '#a855f7',
+    gradient: 'linear-gradient(135deg, #a855f7, #c084fc)',
   },
   {
     icon: (
@@ -1049,32 +1223,21 @@ const values = [
         <path d="M9 12l2 2 4-4"/>
       </svg>
     ),
-    title: '端到端问责',
-    desc: '单一团队负责全流程，彻底消除 "这个问题是前端的/后端的/设计的" 等推诿，真正对最终产品负责。',
-    color: '#a855f7',
-    gradient: 'linear-gradient(135deg, #a855f7, #c084fc)',
-  },
-  {
-    icon: (
-      <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-        <circle cx="12" cy="12" r="10"/>
-        <polyline points="12 6 12 12 16 14"/>
-      </svg>
-    ),
-    title: '极速迭代',
-    desc: '想法到可用原型只需数小时，用户反馈直达 AI 工作流，实现天级甚至小时级的持续交付节奏。',
+    title: '验证优先于生成',
+    desc: '生成代码已不稀缺，可信才稀缺。测试、评测集、审查智能体与安全扫描组成自动门禁——拿不出证据的变更不会合并。',
     color: '#06b6d4',
     gradient: 'linear-gradient(135deg, #06b6d4, #22d3ee)',
   },
   {
     icon: (
       <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-        <path d="M12 2a7 7 0 0 1 7 7c0 2.4-1 4.5-2.6 6L12 22l-4.4-7A9 9 0 0 1 5 9a7 7 0 0 1 7-7z"/>
-        <circle cx="12" cy="9" r="2.5"/>
+        <polygon points="12 2 2 7 12 12 22 7 12 2"/>
+        <polyline points="2 17 12 22 22 17"/>
+        <polyline points="2 12 12 17 22 12"/>
       </svg>
     ),
-    title: '持续进化',
-    desc: '产品上线后 AI 持续监控用户行为与系统指标，自动识别优化机会，让软件像生物一样不断进化。',
+    title: '上下文复利',
+    desc: '代码库知识、团队约定与历史决策沉淀为智能体可读的项目记忆，每一次交付都让下一次更快、更准。',
     color: '#f59e0b',
     gradient: 'linear-gradient(135deg, #f59e0b, #fbbf24)',
   },
@@ -1086,19 +1249,19 @@ function ValueProps() {
       <div className="section-glow" aria-hidden="true" />
       <div className="container">
         <ScrollReveal>
-          <span className="badge">端到端价值</span>
+          <span className="badge">新范式</span>
           <h2 className="section-title" style={{ marginTop: 16 }}>
-            为什么选择<span className="gradient-text"> AI 原生</span>开发？
+            为什么是<span className="gradient-text">智能体原生</span>开发？
           </h2>
           <p className="section-subtitle">
-            AI 不是工具，而是全新的软件开发范式——从组织架构到交付节奏的彻底重塑。
+            AI 不再只是写代码的助手。在新范式里，规格、上下文与验证才是核心资产，代码是可以随时再生成的产物。
           </p>
         </ScrollReveal>
 
         <div className="value-grid" style={{ marginTop: 56 }}>
           {values.map((item, i) => (
             <ScrollReveal key={item.title} delay={i * 0.12}>
-              <motion.div
+              <m.div
                 className="value-card"
                 whileHover={{ y: -6 }}
                 transition={{ duration: 0.3 }}
@@ -1125,7 +1288,7 @@ function ValueProps() {
                   opacity: 0,
                   transition: 'opacity 0.3s ease',
                 }} className="value-card-accent" />
-              </motion.div>
+              </m.div>
             </ScrollReveal>
           ))}
         </div>
@@ -1136,13 +1299,14 @@ function ValueProps() {
 
 // ─── Comparison Table ────────────────────────────────────────────────────────
 const compareRows = [
-  { label: '需求到上线周期', traditional: '2-6 个月', ai: '3-14 天', aiWin: true },
-  { label: '需求传递损耗', traditional: '高（文档→设计→开发→测试）', ai: '低（AI 统一上下文）', aiWin: true },
-  { label: '跨角色协作成本', traditional: 'PM × 设计师 × 前端 × 后端 × QA × DevOps', ai: 'AI 多智能体协同', aiWin: true },
-  { label: '测试覆盖率', traditional: '40-60%', ai: '90%+（AI 自动生成）', aiWin: true },
-  { label: 'Bug 发现时机', traditional: '测试阶段 / 上线后', ai: '编码时实时检测', aiWin: true },
-  { label: '文档维护', traditional: '滞后、容易过时', ai: 'AI 自动同步更新', aiWin: true },
-  { label: '技术债累积', traditional: '快 → 持续增长', ai: 'AI 持续重构治理', aiWin: true },
+  { label: '开发核心', traditional: '人写代码', assisted: '人写代码，AI 补全', ai: '人定义规格，智能体实现' },
+  { label: '需求到上线周期', traditional: '2-6 个月', assisted: '1-3 个月', ai: '3-14 天' },
+  { label: '事实来源', traditional: '分散的文档与口头沟通', assisted: '代码 + 滞后的文档', ai: '可执行规格（验收即测试）' },
+  { label: '工作方式', traditional: '多角色串行交接', assisted: '单人单线程 + 聊天助手', ai: '多智能体并行、异步执行' },
+  { label: '质量保障', traditional: '测试阶段人工发现', assisted: '人工逐行审查 AI 代码', ai: '测试先行 + 审查智能体 + 评测门禁' },
+  { label: '人的角色', traditional: '执行者', assisted: '执行者 + 校对者', ai: '架构师、编排者、决策者' },
+  { label: '知识沉淀', traditional: '依赖个人经验', assisted: '每次对话从零开始', ai: '项目记忆持续复利' },
+  { label: '上线之后', traditional: '被动响应故障', assisted: '被动响应故障', ai: '观测信号自动回流为规格' },
 ]
 
 function ComparisonTable() {
@@ -1151,31 +1315,37 @@ function ComparisonTable() {
       <div className="section-glow" aria-hidden="true" />
       <div className="container">
         <ScrollReveal>
-          <span className="badge">代际对比</span>
+          <span className="badge">三代对比</span>
           <h2 className="section-title" style={{ marginTop: 16 }}>
-            传统开发 vs <span className="gradient-text">AI 原生开发</span>
+            从 AI 辅助到<span className="gradient-text">智能体原生</span>
           </h2>
+          <p className="section-subtitle">
+            给工程师配一个编码助手，只是把旧流程跑得快一点；智能体原生改变的是谁来做、怎么验证、知识如何积累。
+          </p>
         </ScrollReveal>
 
         <ScrollReveal delay={0.15}>
           <div className="compare-scroll" style={{ marginTop: 48 }}>
-            <table className="compare-table">
+            <table className="compare-table compare-table-3gen">
               <thead>
                 <tr>
-                  <th style={{ width: '30%' }}>对比维度</th>
-                  <th style={{ width: '35%' }}>
-                    <span style={{ color: 'var(--text-muted)' }}>传统开发模式</span>
+                  <th style={{ width: '18%' }}>对比维度</th>
+                  <th style={{ width: '24%' }}>
+                    <span style={{ color: 'var(--text-muted)' }}>传统开发</span>
                   </th>
-                  <th style={{ width: '35%' }}>
+                  <th style={{ width: '26%' }}>
+                    <span style={{ color: 'var(--text-muted)' }}>AI 辅助开发</span>
+                  </th>
+                  <th style={{ width: '32%' }}>
                       <span style={{ background: 'var(--gradient)', WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent', backgroundClip: 'text' }}>
-                      造翼科技 AI 原生
+                      造翼 · 智能体原生
                     </span>
                   </th>
                 </tr>
               </thead>
               <tbody>
                 {compareRows.map((row, i) => (
-                  <motion.tr
+                  <m.tr
                     key={row.label}
                     initial={{ opacity: 0, x: -20 }}
                     whileInView={{ opacity: 1, x: 0 }}
@@ -1187,10 +1357,13 @@ function ComparisonTable() {
                     <td style={{ color: 'var(--text-muted)' }}>
                       <span className="cross">✕</span> {row.traditional}
                     </td>
-                    <td style={{ fontWeight: row.aiWin ? 600 : 400 }}>
+                    <td style={{ color: 'var(--text-body)' }}>
+                      <span className="partial">～</span> {row.assisted}
+                    </td>
+                    <td style={{ fontWeight: 600 }}>
                       <span className="check" style={{ marginRight: 4 }}>✓</span> {row.ai}
                     </td>
-                  </motion.tr>
+                  </m.tr>
                 ))}
               </tbody>
             </table>
@@ -1209,15 +1382,14 @@ function CTA() {
         <ScrollReveal className="cta-panel">
           <span className="badge">立即开始</span>
           <h2 className="cta-title" style={{ marginTop: 16 }}>
-            Ready to Build with <span className="gradient-text">AI</span>?
+            Ready to Build with <span className="gradient-text">Agents</span>?
           </h2>
           <p className="cta-subtitle">
-            从创意到产品，
-            <br />
-            让 AI 与专业工程团队共同加速你的软件交付。
+            <span className="nowrap-phrase">你带来想法与判断，</span>
+            <span className="nowrap-phrase">我们带来智能体集群与工程体系。</span>
           </p>
 
-          <motion.div
+          <m.div
             className="cta-actions"
             initial={{ opacity: 0, y: 20 }}
             whileInView={{ opacity: 1, y: 0 }}
@@ -1227,7 +1399,7 @@ function CTA() {
             <a href="https://t.me/Morty_an" target="_blank" rel="noopener noreferrer" className="btn btn-primary" style={{ padding: '16px 40px', fontSize: 16 }}>
               Start Your Project
             </a>
-          </motion.div>
+          </m.div>
         </ScrollReveal>
       </div>
     </section>
@@ -1240,7 +1412,7 @@ function Footer() {
     <footer className="footer">
       <div className="container">
         <div className="footer-panel">
-          <p className="footer-copy">© {new Date().getFullYear()} 造翼科技 ZaoYi Tech. AI 原生端到端软件开发.</p>
+          <p className="footer-copy">© {new Date().getFullYear()} 造翼科技 ZaoYi Tech. 智能体原生端到端软件开发.</p>
           <p className="footer-contact">
             联系：<a href="https://t.me/Morty_an" target="_blank" rel="noopener noreferrer">@Morty_an</a>
           </p>
@@ -1254,19 +1426,25 @@ function Footer() {
 export default function App() {
   return (
     <ThemeProvider>
-      <VBCodeBackground />
-      <div style={{ position: 'relative', zIndex: 1 }}>
-        <Navbar />
-        <main>
-          <Hero />
-          <Pipeline />
-          <AdvantageCards />
-          <ValueProps />
-          <ComparisonTable />
-          <CTA />
-        </main>
-        <Footer />
-      </div>
+      {/* LazyMotion + `m` ships only the DOM animation features we use,
+          instead of the full framer-motion bundle. */}
+      <LazyMotion features={domAnimation} strict>
+        <MotionConfig reducedMotion="user">
+          <VBCodeBackground />
+          <div style={{ position: 'relative', zIndex: 1 }}>
+            <Navbar />
+            <main>
+              <Hero />
+              <Pipeline />
+              <AdvantageCards />
+              <ValueProps />
+              <ComparisonTable />
+              <CTA />
+            </main>
+            <Footer />
+          </div>
+        </MotionConfig>
+      </LazyMotion>
     </ThemeProvider>
   )
 }
